@@ -89,6 +89,9 @@ class EVSE:
     applied_power_kw: float = 0.0
     energy_kwh: float = 0.0
 
+    # Para métricas ao final (energia verde estimada)
+    green_energy_kwh: float = 0.0
+
     def maybe_toggle_connection(self, rng: random.Random, cfg: SimulationConfig) -> None:
         if not self.connected:
             if rng.random() < cfg.evse_connect_probability_per_tick:
@@ -104,9 +107,14 @@ class EVSE:
     def apply_power(self, power_kw: float) -> None:
         self.applied_power_kw = max(0.0, power_kw)
 
-    def tick_energy(self, seconds: int) -> None:
-        # kWh += kW * h
-        self.energy_kwh += self.applied_power_kw * (seconds / 3600)
+    def tick_energy(self, seconds: int, green_share: float) -> None:
+        """Atualiza energia total e energia verde estimada.
+
+        green_share deve estar no intervalo [0.0, 1.0].
+        """
+        delta_kwh = self.applied_power_kw * (seconds / 3600)
+        self.energy_kwh += delta_kwh
+        self.green_energy_kwh += delta_kwh * max(0.0, min(1.0, green_share))
 
 
 # -----------------------------
@@ -144,7 +152,7 @@ class DLMEngine:
             return
 
         # Distribuição justa simples (equal share), respeitando demanda
-        remaining_kw = available_kw
+        remaining_kw = max(0.0, available_kw)
         remaining = active[:]
 
         # Reset para evitar “carregar” valor anterior
@@ -157,7 +165,11 @@ class DLMEngine:
 
             for e in remaining:
                 requested = min(e.target_power_kw, self.cfg.evse_max_power_kw)
-                give = min(requested, share)
+
+                # Corrige bug: nunca pode alocar acima do que ainda falta para atingir o requested
+                need = max(0.0, requested - e.applied_power_kw)
+                give = min(need, share)
+
                 e.apply_power(e.applied_power_kw + give)
                 remaining_kw -= give
 
@@ -211,7 +223,9 @@ def main() -> None:
     evses = [EVSE("EVSE-01"), EVSE("EVSE-02")]
 
     print("ChargeGrid Intelligence — PoC Sprint 2")
-    print(f"Config: P={cfg.grid_contract_limit_kw:.1f}kW | B={cfg.building_base_load_kw:.1f}kW | EVSE_max={cfg.evse_max_power_kw:.1f}kW")
+    print(
+        f"Config: P={cfg.grid_contract_limit_kw:.1f}kW | B={cfg.building_base_load_kw:.1f}kW | EVSE_max={cfg.evse_max_power_kw:.1f}kW"
+    )
     print("Rodando simulação no terminal...\n")
 
     for t in range(0, cfg.duration_seconds, cfg.tick_seconds):
@@ -227,13 +241,16 @@ def main() -> None:
         # 3) DLM aloca potência para EVSEs
         dlm.allocate(evses, available_kw)
 
-        # 4) Atualiza energia acumulada (kWh)
+        # 4) Atualiza energia acumulada (kWh) + energia verde estimada
+        total_ev_kw = sum(e.applied_power_kw for e in evses)
+        green_kw = min(total_ev_kw, solar_kw)
+        green_share = (green_kw / total_ev_kw) if total_ev_kw > 0 else 0.0
+
         for e in evses:
-            e.tick_energy(cfg.tick_seconds)
+            e.tick_energy(cfg.tick_seconds, green_share=green_share)
 
         # 5) Métricas do tick
-        total_ev_kw = sum(e.applied_power_kw for e in evses)
-        green_pct = estimate_green_percentage(total_ev_kw, solar_kw)
+        green_pct = 100.0 * green_share if total_ev_kw > 0 else 0.0
 
         # 6) Log em estilo "operacional" (terminal)
         evse_status = " | ".join(
@@ -248,19 +265,16 @@ def main() -> None:
 
         time.sleep(0.05)  # pequeno delay só pra leitura humana
 
-    # Sumário final
+    # Sumário final (baseado em energia acumulada)
     total_energy_kwh = sum(e.energy_kwh for e in evses)
-    # Estimativa simplificada: assume % verde médio usando a energia final e o pico solar (didático)
-    avg_green_pct = estimate_green_percentage(
-        total_ev_power_kw=(sum(e.applied_power_kw for e in evses) or 0.0),
-        solar_kw=solar.generation_kw(cfg.duration_seconds // 2),
-    )
+    total_green_energy_kwh = sum(e.green_energy_kwh for e in evses)
 
-    # Para CO2 evitado: usa total_energy_kwh * fator * (avg_green_pct/100)
-    co2_avoided = estimate_co2_avoided_kg(total_energy_kwh * (avg_green_pct / 100.0))
+    avg_green_pct = (100.0 * total_green_energy_kwh / total_energy_kwh) if total_energy_kwh > 0 else 0.0
+    co2_avoided = estimate_co2_avoided_kg(total_green_energy_kwh)
 
     print("\n--- SUMÁRIO FINAL (PoC) ---")
     print(f"Energia total entregue aos EVs: {total_energy_kwh:.2f} kWh")
+    print(f"Energia verde estimada: {total_green_energy_kwh:.2f} kWh")
     print(f"Percentual estimado de energia verde: {avg_green_pct:.1f}%")
     print(f"CO2 evitado (estimado): {co2_avoided:.2f} kg")
 
